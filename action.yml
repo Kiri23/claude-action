@@ -1,0 +1,100 @@
+name: "Claude Query"
+description: "Connect to Tailscale and query Claude via claude-gateway"
+
+inputs:
+  ts-oauth-client-id:
+    description: "Tailscale OAuth client ID"
+    required: true
+  ts-oauth-secret:
+    description: "Tailscale OAuth secret"
+    required: true
+  gateway-token:
+    description: "Claude Gateway bearer token"
+    required: true
+  prompt:
+    description: "The prompt to send to Claude"
+    required: true
+  gateway-url:
+    description: "Gateway URL"
+    required: false
+    default: "https://vps.tailc0560d.ts.net/claude"
+  max-turns:
+    description: "Max turns for the query"
+    required: false
+    default: "10"
+  stream:
+    description: "Use streaming endpoint (true/false)"
+    required: false
+    default: "false"
+
+outputs:
+  output:
+    description: "Claude's response text"
+    value: ${{ steps.query.outputs.output }}
+  session-id:
+    description: "Session ID for resuming"
+    value: ${{ steps.query.outputs.session_id }}
+  cost-usd:
+    description: "Cost in USD"
+    value: ${{ steps.query.outputs.cost_usd }}
+  success:
+    description: "Whether the query succeeded"
+    value: ${{ steps.query.outputs.success }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Connect to Tailscale
+      uses: tailscale/github-action@v4
+      with:
+        oauth-client-id: ${{ inputs.ts-oauth-client-id }}
+        oauth-secret: ${{ inputs.ts-oauth-secret }}
+        tags: tag:ci
+        ping: vps.tailc0560d.ts.net
+
+    - name: Query Claude Gateway
+      id: query
+      shell: bash
+      env:
+        GATEWAY_URL: ${{ inputs.gateway-url }}
+        GATEWAY_TOKEN: ${{ inputs.gateway-token }}
+        PROMPT: ${{ inputs.prompt }}
+        MAX_TURNS: ${{ inputs.max-turns }}
+        STREAM: ${{ inputs.stream }}
+      run: |
+        ENDPOINT="/query"
+        if [ "$STREAM" = "true" ]; then
+          ENDPOINT="/query/stream"
+        fi
+
+        RESPONSE=$(curl -sf --max-time 300 \
+          -X POST "${GATEWAY_URL}${ENDPOINT}" \
+          -H "Authorization: Bearer ${GATEWAY_TOKEN}" \
+          -H "Content-Type: application/json" \
+          -d "$(jq -n --arg p "$PROMPT" --argjson t "$MAX_TURNS" \
+            '{prompt: $p, maxTurns: $t}')")
+
+        # Parse response
+        OUTPUT=$(echo "$RESPONSE" | jq -r '.output // empty')
+        SESSION_ID=$(echo "$RESPONSE" | jq -r '.sessionId // empty')
+        COST_USD=$(echo "$RESPONSE" | jq -r '.costUsd // 0')
+        SUCCESS=$(echo "$RESPONSE" | jq -r '.success // false')
+
+        # Set outputs (handle multiline)
+        {
+          echo "output<<CLAUDE_EOF"
+          echo "$OUTPUT"
+          echo "CLAUDE_EOF"
+        } >> "$GITHUB_OUTPUT"
+
+        echo "session_id=${SESSION_ID}" >> "$GITHUB_OUTPUT"
+        echo "cost_usd=${COST_USD}" >> "$GITHUB_OUTPUT"
+        echo "success=${SUCCESS}" >> "$GITHUB_OUTPUT"
+
+        # Print summary
+        echo "### Claude Response" >> "$GITHUB_STEP_SUMMARY"
+        echo "" >> "$GITHUB_STEP_SUMMARY"
+        echo "$OUTPUT" >> "$GITHUB_STEP_SUMMARY"
+        echo "" >> "$GITHUB_STEP_SUMMARY"
+        echo "---" >> "$GITHUB_STEP_SUMMARY"
+        echo "Cost: \$${COST_USD} | Success: ${SUCCESS}" >> "$GITHUB_STEP_SUMMARY"
