@@ -1,5 +1,5 @@
 name: "Claude Query"
-description: "Connect to Tailscale and query Claude via claude-gateway"
+description: "Connect to Tailscale and query Claude via claude-gateway. Supports raw prompts and named agents."
 
 inputs:
   ts-oauth-client-id:
@@ -12,14 +12,18 @@ inputs:
     description: "Claude Gateway bearer token"
     required: true
   prompt:
-    description: "The prompt to send to Claude"
+    description: "The prompt (for /query) or input (for /agent/:name) to send"
     required: true
+  agent:
+    description: "Agent name to execute (e.g. 'reviewer', 'content-pipeline'). If set, calls /agent/:name instead of /query."
+    required: false
+    default: ""
   gateway-url:
     description: "Gateway URL"
     required: false
     default: "https://vps.tailc0560d.ts.net/claude"
   max-turns:
-    description: "Max turns for the query"
+    description: "Max turns for the query (ignored when using agent, agent has its own config)"
     required: false
     default: "10"
   stream:
@@ -40,6 +44,9 @@ outputs:
   success:
     description: "Whether the query succeeded"
     value: ${{ steps.query.outputs.success }}
+  agent:
+    description: "Agent name used (empty if raw query)"
+    value: ${{ steps.query.outputs.agent }}
 
 runs:
   using: "composite"
@@ -59,26 +66,41 @@ runs:
         GATEWAY_URL: ${{ inputs.gateway-url }}
         GATEWAY_TOKEN: ${{ inputs.gateway-token }}
         PROMPT: ${{ inputs.prompt }}
+        AGENT: ${{ inputs.agent }}
         MAX_TURNS: ${{ inputs.max-turns }}
         STREAM: ${{ inputs.stream }}
       run: |
-        ENDPOINT="/query"
-        if [ "$STREAM" = "true" ]; then
-          ENDPOINT="/query/stream"
+        if [ -n "$AGENT" ]; then
+          # Agent mode: POST /agent/:name with { input }
+          ENDPOINT="/agent/${AGENT}"
+          STREAM_FLAG="false"
+          if [ "$STREAM" = "true" ]; then
+            STREAM_FLAG="true"
+          fi
+          BODY=$(jq -n --arg input "$PROMPT" --argjson stream "$STREAM_FLAG" \
+            '{input: $input, stream: $stream}')
+        else
+          # Raw query mode: POST /query with { prompt, maxTurns }
+          ENDPOINT="/query"
+          if [ "$STREAM" = "true" ]; then
+            ENDPOINT="/query/stream"
+          fi
+          BODY=$(jq -n --arg p "$PROMPT" --argjson t "$MAX_TURNS" \
+            '{prompt: $p, maxTurns: $t}')
         fi
 
         RESPONSE=$(curl -sf --max-time 300 \
           -X POST "${GATEWAY_URL}${ENDPOINT}" \
           -H "Authorization: Bearer ${GATEWAY_TOKEN}" \
           -H "Content-Type: application/json" \
-          -d "$(jq -n --arg p "$PROMPT" --argjson t "$MAX_TURNS" \
-            '{prompt: $p, maxTurns: $t}')")
+          -d "$BODY")
 
         # Parse response
         OUTPUT=$(echo "$RESPONSE" | jq -r '.output // empty')
         SESSION_ID=$(echo "$RESPONSE" | jq -r '.sessionId // empty')
         COST_USD=$(echo "$RESPONSE" | jq -r '.costUsd // 0')
         SUCCESS=$(echo "$RESPONSE" | jq -r '.success // false')
+        AGENT_USED=$(echo "$RESPONSE" | jq -r '.agent // empty')
 
         # Set outputs (handle multiline)
         {
@@ -90,9 +112,14 @@ runs:
         echo "session_id=${SESSION_ID}" >> "$GITHUB_OUTPUT"
         echo "cost_usd=${COST_USD}" >> "$GITHUB_OUTPUT"
         echo "success=${SUCCESS}" >> "$GITHUB_OUTPUT"
+        echo "agent=${AGENT_USED}" >> "$GITHUB_OUTPUT"
 
         # Print summary
-        echo "### Claude Response" >> "$GITHUB_STEP_SUMMARY"
+        HEADER="Claude Response"
+        if [ -n "$AGENT_USED" ]; then
+          HEADER="Agent: ${AGENT_USED}"
+        fi
+        echo "### ${HEADER}" >> "$GITHUB_STEP_SUMMARY"
         echo "" >> "$GITHUB_STEP_SUMMARY"
         echo "$OUTPUT" >> "$GITHUB_STEP_SUMMARY"
         echo "" >> "$GITHUB_STEP_SUMMARY"
